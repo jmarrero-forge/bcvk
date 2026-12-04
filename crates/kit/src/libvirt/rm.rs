@@ -199,6 +199,26 @@ pub fn remove_vm_forced(
     )
 }
 
+/// Remove an already-listed VM without confirmation
+///
+/// Like [`remove_vm_forced`], for callers such as `rm-all` that already
+/// have the domain's info.
+pub(crate) fn remove_listed_vm(
+    global_opts: &crate::libvirt::LibvirtOptions,
+    domain: &crate::domain_list::PodmanBootcDomain,
+    stop_if_running: bool,
+) -> Result<()> {
+    let is_persistent = is_domain_persistent(global_opts, &domain.name)?;
+    remove_vm_impl(
+        global_opts,
+        &domain.name,
+        &domain.state,
+        is_persistent,
+        domain,
+        stop_if_running,
+    )
+}
+
 /// Execute the libvirt rm command
 pub fn run(global_opts: &crate::libvirt::LibvirtOptions, opts: LibvirtRmOpts) -> Result<()> {
     use crate::domain_list::DomainLister;

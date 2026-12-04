@@ -1371,3 +1371,92 @@ fn test_libvirt_rm_all_managed_save_domain() -> TestResult {
     Ok(())
 }
 integration_test!(test_libvirt_rm_all_managed_save_domain);
+
+/// Return a domain's disk path as `bcvk libvirt list` reports it
+fn domain_disk_path(domain_name: &str) -> anyhow::Result<String> {
+    let sh = shell()?;
+    let bck = get_bck_command()?;
+    let stdout = cmd!(sh, "{bck} libvirt list {domain_name} --format json").read()?;
+    // Given a domain name, `list` prints that domain's object rather than an array
+    let domain: serde_json::Value = serde_json::from_str(&stdout)?;
+    domain["disk_path"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow::anyhow!("no disk_path for {domain_name} in `libvirt list`"))
+}
+
+/// Return the backing file of a qcow2 disk
+fn disk_backing_file(disk_path: &str) -> anyhow::Result<String> {
+    let sh = shell()?;
+    // -U: the disk is in use by a live VM
+    let stdout = cmd!(sh, "qemu-img info -U --output=json {disk_path}").read()?;
+    let info: serde_json::Value = serde_json::from_str(&stdout)?;
+    info["full-backing-filename"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow::anyhow!("{disk_path} has no backing file:\n{stdout}"))
+}
+
+/// Test that `rm-all --stop` removes transient domains
+///
+/// A transient domain is gone once destroyed, and its disk is an overlay
+/// that libvirt deletes itself, so there's nothing left to undefine or
+/// delete; the shared base disk must survive.
+/// <https://github.com/bootc-dev/bcvk/issues/429>
+fn test_libvirt_rm_all_transient_domain() -> TestResult {
+    let sh = shell()?;
+    let bck = get_bck_command()?;
+    let test_image = get_test_image();
+    let label = LIBVIRT_INTEGRATION_TEST_LABEL;
+    // Label unique to this test, to avoid removing other tests' VMs
+    let rm_all_label = "test-rm-all-transient";
+    let suffix = random_suffix();
+    let transient = format!("test-rm-all-transient-{suffix}");
+    let persistent = format!("test-rm-all-persistent-{suffix}");
+    let vms = [&transient, &persistent];
+    defer! {
+        for name in vms {
+            cleanup_domain(name);
+        }
+    }
+
+    for (name, extra_args) in [(&transient, &["--transient"][..]), (&persistent, &[])] {
+        cmd!(
+            sh,
+            "{bck} libvirt run --name {name} --label {label} --label {rm_all_label} --memory 512M --cpus 1 --filesystem ext4 {extra_args...} {test_image}"
+        )
+        .run()?;
+    }
+    // The persistent VM's disk is a clone backed by the base disk, which the
+    // transient VM's overlay is backed by too
+    let persistent_disk = domain_disk_path(&persistent)?;
+    let base_disk = disk_backing_file(&persistent_disk)?;
+    assert_eq!(
+        base_disk,
+        disk_backing_file(&domain_disk_path(&transient)?)?
+    );
+
+    cmd!(
+        sh,
+        "{bck} libvirt rm-all --force --stop --label {rm_all_label}"
+    )
+    .run()?;
+
+    let list = cmd!(sh, "virsh list --all --name").read()?;
+    for name in vms {
+        assert!(
+            !list.lines().any(|l| l.trim() == name.as_str()),
+            "{name} still exists after rm-all:\n{list}"
+        );
+    }
+    assert!(
+        std::path::Path::new(&base_disk).exists(),
+        "rm-all deleted the base disk {base_disk}"
+    );
+    assert!(
+        !std::path::Path::new(&persistent_disk).exists(),
+        "rm-all left {persistent_disk} behind"
+    );
+    Ok(())
+}
+integration_test!(test_libvirt_rm_all_transient_domain);
