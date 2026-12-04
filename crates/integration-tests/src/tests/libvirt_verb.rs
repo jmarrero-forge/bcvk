@@ -1401,7 +1401,8 @@ fn disk_backing_file(disk_path: &str) -> anyhow::Result<String> {
 ///
 /// A transient domain is gone once destroyed, and its disk is an overlay
 /// that libvirt deletes itself, so there's nothing left to undefine or
-/// delete; the shared base disk must survive.
+/// delete; the shared base disk must survive. A paused transient domain is
+/// still active, so it must not be mistaken for a stopped one.
 /// <https://github.com/bootc-dev/bcvk/issues/429>
 fn test_libvirt_rm_all_transient_domain() -> TestResult {
     let sh = shell()?;
@@ -1412,28 +1413,52 @@ fn test_libvirt_rm_all_transient_domain() -> TestResult {
     let rm_all_label = "test-rm-all-transient";
     let suffix = random_suffix();
     let transient = format!("test-rm-all-transient-{suffix}");
+    let paused = format!("test-rm-all-paused-{suffix}");
     let persistent = format!("test-rm-all-persistent-{suffix}");
-    let vms = [&transient, &persistent];
+    let vms = [&transient, &paused, &persistent];
     defer! {
         for name in vms {
             cleanup_domain(name);
         }
     }
 
-    for (name, extra_args) in [(&transient, &["--transient"][..]), (&persistent, &[])] {
+    for (name, extra_args) in [
+        (&transient, &["--transient"][..]),
+        (&paused, &["--transient"]),
+        (&persistent, &[]),
+    ] {
         cmd!(
             sh,
             "{bck} libvirt run --name {name} --label {label} --label {rm_all_label} --memory 512M --cpus 1 --filesystem ext4 {extra_args...} {test_image}"
         )
         .run()?;
     }
+    cmd!(sh, "virsh suspend {paused}").run()?;
     // The persistent VM's disk is a clone backed by the base disk, which the
-    // transient VM's overlay is backed by too
+    // transient VMs' overlays are backed by too
     let persistent_disk = domain_disk_path(&persistent)?;
     let base_disk = disk_backing_file(&persistent_disk)?;
-    assert_eq!(
-        base_disk,
-        disk_backing_file(&domain_disk_path(&transient)?)?
+    for name in [&transient, &paused] {
+        assert_eq!(base_disk, disk_backing_file(&domain_disk_path(name)?)?);
+    }
+
+    // Without --stop, rm-all must leave the paused VM and its overlay alone
+    let paused_disk = domain_disk_path(&paused)?;
+    let output = cmd!(sh, "{bck} libvirt rm-all --force --label {rm_all_label}")
+        .ignore_status()
+        .output()?;
+    assert!(
+        !output.status.success(),
+        "rm-all without --stop succeeded with active VMs"
+    );
+    let list = cmd!(sh, "virsh list --all --name").read()?;
+    assert!(
+        list.lines().any(|l| l.trim() == paused.as_str()),
+        "rm-all without --stop removed {paused}:\n{list}"
+    );
+    assert!(
+        std::path::Path::new(&paused_disk).exists(),
+        "rm-all without --stop deleted {paused_disk}"
     );
 
     cmd!(
