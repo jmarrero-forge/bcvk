@@ -82,64 +82,26 @@ pub fn run(global_opts: &crate::libvirt::LibvirtOptions, opts: LibvirtRmAllOpts)
     for domain in &domains {
         println!("Removing VM '{}'...", domain.name);
 
-        // Stop if running
-        if domain.is_running() {
-            if opts.stop {
-                println!("  Stopping running VM...");
-                let output = global_opts
-                    .virsh_command()
-                    .args(&["destroy", &domain.name])
-                    .output()
-                    .with_context(|| format!("Failed to stop VM '{}'", domain.name))?;
-
-                if !output.status.success() {
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    eprintln!("  Failed to stop VM '{}': {}", domain.name, stderr);
-                    error_count += 1;
-                    continue;
-                }
-            } else {
-                eprintln!(
-                    "  Skipping '{}': VM is running. Use --stop to force removal.",
-                    domain.name
-                );
-                error_count += 1;
-                continue;
-            }
-        }
-
-        // Remove disk manually if it exists (unmanaged storage)
-        if let Some(ref disk_path) = domain.disk_path {
-            if std::path::Path::new(disk_path).exists() {
-                println!("  Removing disk image...");
-                if let Err(e) = std::fs::remove_file(disk_path) {
-                    eprintln!(
-                        "  Warning: Failed to remove disk file '{}': {}",
-                        disk_path, e
-                    );
-                    // Continue anyway - libvirt may still have the domain
-                }
-            }
-        }
-
-        // Remove libvirt domain with nvram
-        println!("  Removing libvirt domain...");
-        let output = global_opts
-            .virsh_command()
-            .args(&["undefine", &domain.name, "--nvram", "--managed-save"])
-            .output()
-            .with_context(|| format!("Failed to undefine domain '{}'", domain.name))?;
-
-        if output.status.success() {
-            println!("  VM '{}' removed successfully", domain.name);
-            removed_count += 1;
-        } else {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+        if domain.is_running() && !opts.stop {
             eprintln!(
-                "  Failed to remove libvirt domain '{}': {}",
-                domain.name, stderr
+                "  Skipping '{}': VM is running. Use --stop to force removal.",
+                domain.name
             );
             error_count += 1;
+            continue;
+        }
+
+        // Share rm's removal path, which knows that destroying a transient
+        // domain is all there is to do: libvirt deletes its disk overlay.
+        match crate::libvirt::rm::remove_listed_vm(global_opts, domain, opts.stop) {
+            Ok(()) => {
+                println!("  VM '{}' removed successfully", domain.name);
+                removed_count += 1;
+            }
+            Err(e) => {
+                eprintln!("  Failed to remove VM '{}': {:#}", domain.name, e);
+                error_count += 1;
+            }
         }
     }
 

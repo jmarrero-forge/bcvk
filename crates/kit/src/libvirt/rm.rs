@@ -71,8 +71,10 @@ fn remove_vm_impl(
 ) -> Result<()> {
     use color_eyre::eyre::Context;
 
-    // Check if VM is running
-    if state == "running" {
+    // Check if VM is running. A transient VM is active in any state (e.g.
+    // paused), and destroying it is all there is to do: libvirt deletes its
+    // disk overlay.
+    if state == "running" || !is_persistent {
         if stop_if_running {
             let output = global_opts
                 .virsh_command()
@@ -95,8 +97,9 @@ fn remove_vm_impl(
             }
         } else {
             return Err(color_eyre::eyre::eyre!(
-                "VM '{}' is running. Cannot remove without stopping.",
-                vm_name
+                "VM '{}' is {}. Use --stop to remove it.",
+                vm_name,
+                state
             ));
         }
     }
@@ -199,6 +202,26 @@ pub fn remove_vm_forced(
     )
 }
 
+/// Remove an already-listed VM without confirmation
+///
+/// Like [`remove_vm_forced`], for callers such as `rm-all` that already
+/// have the domain's info.
+pub(crate) fn remove_listed_vm(
+    global_opts: &crate::libvirt::LibvirtOptions,
+    domain: &crate::domain_list::PodmanBootcDomain,
+    stop_if_running: bool,
+) -> Result<()> {
+    let is_persistent = is_domain_persistent(global_opts, &domain.name)?;
+    remove_vm_impl(
+        global_opts,
+        &domain.name,
+        &domain.state,
+        is_persistent,
+        domain,
+        stop_if_running,
+    )
+}
+
 /// Execute the libvirt rm command
 pub fn run(global_opts: &crate::libvirt::LibvirtOptions, opts: LibvirtRmOpts) -> Result<()> {
     use crate::domain_list::DomainLister;
@@ -223,15 +246,16 @@ pub fn run(global_opts: &crate::libvirt::LibvirtOptions, opts: LibvirtRmOpts) ->
         .get_domain_info(&opts.name)
         .with_context(|| format!("Failed to get info for VM '{}'", opts.name))?;
 
-    // Check if VM is running
-    if state == "running" {
+    // Check if VM is running; removing a transient VM always means stopping it
+    if state == "running" || !is_persistent {
         // --force implies --stop
         if opts.stop || opts.force {
-            println!("Stopping running VM '{}'...", opts.name);
+            println!("Stopping VM '{}'...", opts.name);
         } else {
             return Err(color_eyre::eyre::eyre!(
-                "VM '{}' is running. Use --stop or --force to remove a running VM, or stop it first.",
-                opts.name
+                "VM '{}' is {}. Use --stop or --force to remove it, or stop it first.",
+                opts.name,
+                state
             ));
         }
     }
