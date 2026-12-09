@@ -45,7 +45,7 @@ Run a bootable container as a persistent VM
 
 **--disk-size**=*DISK_SIZE*
 
-    Disk size for the VM (e.g. 20G, 10240M, or plain number for bytes)
+    Disk size for the VM (e.g. 20G, 10240M, or plain number for bytes). Space beyond the cached base disk is left unpartitioned; the root filesystem keeps its size (see --root-size). Not applied with --transient
 
     Default: 20G
 
