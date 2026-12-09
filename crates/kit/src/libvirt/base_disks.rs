@@ -188,13 +188,30 @@ fn create_base_disk(
     }
 }
 
+/// Choose the virtual size of a disk cloned from a base disk.
+///
+/// A clone cannot be smaller than its backing disk, so a requested size below
+/// the base size (e.g. the default `--disk-size` with a base disk built larger
+/// via `--root-size`) keeps the base size.
+fn clone_disk_size(requested: u64, base_virtual_size: u64) -> u64 {
+    if requested < base_virtual_size {
+        debug!(
+            "Requested disk size {requested} is below base disk size {base_virtual_size}, keeping base size"
+        );
+    }
+    requested.max(base_virtual_size)
+}
+
 /// Clone a base disk to create a VM-specific disk
 ///
 /// Uses predictable disk name: `{vm_name}.qcow2`
 /// If the disk already exists, it will be deleted using `virsh vol-delete` first.
+/// The clone is `disk_size` bytes, or the base disk's size if that is larger;
+/// extra space is left unpartitioned.
 pub fn clone_from_base(
     base_disk_path: &Utf8Path,
     vm_name: &str,
+    disk_size: u64,
     connect_uri: Option<&str>,
 ) -> Result<Utf8PathBuf> {
     let pool_path = super::run::get_libvirt_storage_pool_path(connect_uri)?;
@@ -248,9 +265,8 @@ pub fn clone_from_base(
         base_disk_path, vm_disk_path
     );
 
-    // Get the virtual size of the base disk to use for the new volume
     let info = crate::qemu_img::info(base_disk_path)?;
-    let virtual_size = info.virtual_size;
+    let virtual_size = clone_disk_size(disk_size, info.virtual_size);
 
     // Create volume with backing file using vol-create-as
     // This creates a qcow2 image with the base disk as backing file (proper CoW)
@@ -498,4 +514,27 @@ fn check_base_disk_referenced(base_disk: &Utf8Path, vm_disks: &[&Utf8PathBuf]) -
     }
 
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_clone_disk_size() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        // (requested, base, expected)
+        let cases = [
+            (40 * GIB, 20 * GIB, 40 * GIB),
+            (20 * GIB, 20 * GIB, 20 * GIB),
+            (20 * GIB, 50 * GIB, 50 * GIB),
+        ];
+        for (requested, base, expected) in cases {
+            assert_eq!(
+                clone_disk_size(requested, base),
+                expected,
+                "requested={requested} base={base}"
+            );
+        }
+    }
 }

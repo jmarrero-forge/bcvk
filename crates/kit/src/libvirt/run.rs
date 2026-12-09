@@ -224,7 +224,9 @@ pub struct LibvirtRunOpts {
     #[clap(long, default_value = "2")]
     pub cpus: u32,
 
-    /// Disk size for the VM (e.g. 20G, 10240M, or plain number for bytes)
+    /// Disk size for the VM (e.g. 20G, 10240M, or plain number for bytes).
+    /// Space beyond the cached base disk is left unpartitioned; the root
+    /// filesystem keeps its size (see --root-size). Not applied with --transient.
     #[clap(long, default_value = "20G")]
     pub disk_size: String,
 
@@ -513,6 +515,9 @@ pub fn run(global_opts: &crate::libvirt::LibvirtOptions, mut opts: LibvirtRunOpt
         debug!("Added ignition.platform.id=qemu kernel argument to install options");
     }
 
+    let disk_size = crate::utils::parse_size(&opts.disk_size)
+        .with_context(|| format!("Invalid --disk-size: {}", opts.disk_size))?;
+
     // Phase 1: Find or create a base disk image
     let base_disk_path = crate::libvirt::base_disks::find_or_create_base_disk(
         &opts.image,
@@ -528,11 +533,22 @@ pub fn run(global_opts: &crate::libvirt::LibvirtOptions, mut opts: LibvirtRunOpt
     // Phase 2: Clone the base disk to create a VM-specific disk (or use base directly if transient)
     let disk_path = if opts.transient {
         println!("Transient mode: using base disk directly with overlay");
+        let base_size = crate::qemu_img::info(&base_disk_path)?.virtual_size;
+        if disk_size > base_size {
+            tracing::warn!(
+                "--disk-size {} is not applied in transient mode; using base disk size {base_size} bytes",
+                opts.disk_size
+            );
+        }
         base_disk_path
     } else {
-        let cloned_disk =
-            crate::libvirt::base_disks::clone_from_base(&base_disk_path, &vm_name, connect_uri)
-                .with_context(|| "Failed to clone VM disk from base")?;
+        let cloned_disk = crate::libvirt::base_disks::clone_from_base(
+            &base_disk_path,
+            &vm_name,
+            disk_size,
+            connect_uri,
+        )
+        .with_context(|| "Failed to clone VM disk from base")?;
         println!("Created VM disk: {}", cloned_disk);
         cloned_disk
     };

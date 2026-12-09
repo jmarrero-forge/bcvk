@@ -209,6 +209,64 @@ fn test_vm_disk_references_base() -> TestResult {
 }
 integration_test!(test_vm_disk_references_base);
 
+/// Test that `--disk-size` is honored for a VM disk cloned from a base disk
+///
+/// Named to match the `test_base_disk_creation` serialization filter in
+/// `.config/nextest.toml`, since it boots a VM.
+fn test_base_disk_creation_with_disk_size() -> TestResult {
+    const DISK_SIZE: &str = "30G";
+    const EXPECTED_BYTES: u64 = 30 * 1024 * 1024 * 1024;
+
+    let sh = shell()?;
+    let bck = get_bck_command()?;
+    let test_image = get_test_image();
+
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let vm_name = format!("test-disk-size-{}", timestamp);
+
+    cleanup_domain(&vm_name);
+
+    defer! {
+        cleanup_domain(&vm_name);
+    }
+
+    cmd!(
+        sh,
+        "{bck} libvirt run --name {vm_name} --filesystem ext4 --disk-size {DISK_SIZE} --ssh-wait {test_image}"
+    )
+    .run()?;
+
+    // The largest whole disk in the guest is the VM disk
+    let lsblk = cmd!(
+        sh,
+        "{bck} libvirt ssh {vm_name} -- lsblk -b -d -n -o SIZE,TYPE"
+    )
+    .read()?;
+    println!("lsblk output:\n{}", lsblk);
+    let disk_bytes = lsblk
+        .lines()
+        .filter_map(
+            |line| match line.split_whitespace().collect::<Vec<_>>()[..] {
+                [size, "disk"] => size.parse::<u64>().ok(),
+                _ => None,
+            },
+        )
+        .max()
+        .expect("No disk found in lsblk output");
+
+    assert_eq!(
+        disk_bytes, EXPECTED_BYTES,
+        "Guest disk should be {DISK_SIZE}"
+    );
+
+    println!("✓ --disk-size honored for cloned disk");
+    Ok(())
+}
+integration_test!(test_base_disk_creation_with_disk_size);
+
 /// Helper function to cleanup domain and its disk
 fn cleanup_domain(domain_name: &str) {
     println!("Cleaning up domain: {}", domain_name);
